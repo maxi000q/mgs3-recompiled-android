@@ -20,6 +20,7 @@ import android.widget.TextView
 import android.widget.Toast
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.FileWriter
 import java.io.PrintWriter
@@ -40,11 +41,12 @@ class LauncherActivity : Activity() {
         const val STORAGE_REQUEST = 1002
 
         const val ZLIB_OFFSET = 0x1004
-        const val PAYLOAD_BYTES = 0x108BB4
         const val PAYLOAD_VADDR = 0x100000
         const val ENTRY_POINT = 0x100024
 
         const val SECTOR = 2048
+        const val COPY_BUFFER_BYTES = 8 shl 20
+        const val COPY_REPORT_BYTES = 64L shl 20
     }
 
     private lateinit var statusText: TextView
@@ -391,24 +393,44 @@ class LauncherActivity : Activity() {
     }
 
     private fun copyUriToFile(uri: Uri, target: File, onProgress: (Long, Long) -> Unit) {
-        val sizeHint = contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
-        contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(target).use { output ->
-                val buf = ByteArray(1 shl 20)
+        val afd = contentResolver.openAssetFileDescriptor(uri, "r")
+            ?: error("Cannot open the selected file")
+        val total = if (afd.length > 0) afd.length else -1L
+        val rawFd = afd.fileDescriptor
+        afd.parcelFileDescriptor.detachFd()
+        FileInputStream(rawFd).use { source ->
+            val input = source.channel
+            RandomAccessFile(target, "rw").use { raf ->
+                if (total > 0) raf.setLength(total)
+                val output = raf.channel
+                val buffer = ByteBuffer.allocateDirect(COPY_BUFFER_BYTES)
                 var copied = 0L
                 var lastReport = 0L
                 while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    output.write(buf, 0, n)
-                    copied += n
-                    if (sizeHint > 0 && copied - lastReport > (64L shl 20)) {
-                        lastReport = copied
-                        onProgress(copied, sizeHint)
+                    buffer.clear()
+                    if (total > 0 && total - copied < COPY_BUFFER_BYTES) {
+                        buffer.limit((total - copied).toInt())
                     }
+                    var endOfInput = false
+                    while (buffer.hasRemaining()) {
+                        if (input.read(buffer) < 0) {
+                            endOfInput = true
+                            break
+                        }
+                    }
+                    buffer.flip()
+                    while (buffer.hasRemaining()) output.write(buffer)
+                    copied += buffer.position()
+                    if (total > 0 && copied - lastReport >= COPY_REPORT_BYTES) {
+                        lastReport = copied
+                        onProgress(copied, total)
+                    }
+                    if (endOfInput) break
+                    if (total > 0 && copied >= total) break
                 }
+                if (total > 0 && copied < total) error("Disc image copy ended early")
             }
-        } ?: error("Cannot open the selected file")
+        }
     }
 
     private class DirEntry(val extent: Int, val size: Int, val isDir: Boolean, val name: String)
@@ -539,7 +561,7 @@ class LauncherActivity : Activity() {
 
         val inflater = Inflater()
         inflater.setInput(bootBytes, ZLIB_OFFSET, bootBytes.size - ZLIB_OFFSET)
-        val payload = ByteArrayOutputStream(PAYLOAD_BYTES)
+        val payload = ByteArrayOutputStream(1 shl 20)
         val buf = ByteArray(1 shl 16)
         try {
             while (!inflater.finished()) {
@@ -554,8 +576,8 @@ class LauncherActivity : Activity() {
             inflater.end()
         }
         val image = payload.toByteArray()
-        require(image.size == PAYLOAD_BYTES) {
-            "Unexpected payload size ${image.size}, expected $PAYLOAD_BYTES, wrong disc?"
+        require(image.size > ENTRY_POINT - PAYLOAD_VADDR) {
+            "Payload in boot executable is too small to boot"
         }
 
         val eFlags = le32(bootBytes, 36)
