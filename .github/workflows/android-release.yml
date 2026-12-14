@@ -122,9 +122,13 @@ jobs:
             } catch (e) {
               tail = 'could not read build log, ' + e.message;
             }
-            await github.rest.issues.create({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              title: 'CI build failed run ' + context.runId,
-              body: 'Run: ' + context.serverUrl + '/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId + '\n\nLast 120 lines of the build log:\n\n```\n' + tail + '\n```'
-            });
+            try {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: 'CI build failed run ' + context.runId,
+                body: 'Run: ' + context.serverUrl + '/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId + '\n\nLast 120 lines of the build log:\n\n```\n' + tail + '\n```'
+              });
+            } catch (e) {
+              console.log('Could not create issue report, ' + e.message + '\n\nLast 120 lines of the build log:\n\n' + tail);
+            }
