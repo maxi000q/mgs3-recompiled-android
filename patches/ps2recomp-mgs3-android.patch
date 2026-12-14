@@ -1,15 +1,11 @@
 diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
-index 589d768..0a6d2c9 100644
+index 589d768..163c81f 100644
 --- a/ps2xRuntime/CMakeLists.txt
 +++ b/ps2xRuntime/CMakeLists.txt
-@@ -462,6 +462,16 @@ else()
+@@ -462,6 +462,12 @@ else()
      )
  endif()
  
-+# Recompiled game code consists of gigantic machine-generated translation
-+# units (some single functions exceed 10 MB of source). The default -O2
-+# sends the optimiser into an hours-long blowup on these; -O1 keeps
-+# compilation tractable while retaining most of the code quality.
 +foreach(PS2X_RUNNER_SRC IN LISTS RUNNER_SRC_FILES)
 +    set_source_files_properties("${PS2X_RUNNER_SRC}" PROPERTIES
 +        COMPILE_OPTIONS "-O1"
@@ -20,10 +16,10 @@ index 589d768..0a6d2c9 100644
      set_target_properties(ps2EntryRunner PROPERTIES
          UNITY_BUILD ON
 diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
-index 8590f14..b27e1ff 100644
+index 8590f14..a476423 100644
 --- a/ps2xRuntime/src/lib/ps2_pad.cpp
 +++ b/ps2xRuntime/src/lib/ps2_pad.cpp
-@@ -25,6 +25,197 @@ namespace
+@@ -25,6 +25,193 @@ namespace
      constexpr uint16_t PAD_L2 = 0x0100u;
  }
  
@@ -86,9 +82,6 @@ index 8590f14..b27e1ff 100644
 +        return static_cast<uint8_t>(std::clamp(128.0f + v * 127.0f, 0.0f, 255.0f));
 +    }
 +
-+    // Polls every active touch point against the virtual controller zones.
-+    // Returns true when at least one touch produced input; fills btnsOut
-+    // (active-low DualShock bitmask) and the 4 analog stick bytes.
 +    bool updateTouchOverlay(uint16_t &btnsOut, uint8_t *stickData)
 +    {
 +        const int touchCount = GetTouchPointCount();
@@ -169,12 +162,11 @@ index 8590f14..b27e1ff 100644
 +    }
 +}
 +
-+// Drawn from the runtime frame loop (ps2_runtime.cpp) before EndDrawing.
 +void ps2DrawTouchOverlay()
 +{
 +    if (IsGamepadAvailable(0))
 +    {
-+        return; // physical controller connected: keep the screen clean
++        return;
 +    }
 +
 +    const TouchLayout l = touchLayout();
@@ -216,12 +208,12 @@ index 8590f14..b27e1ff 100644
 +    drawZone(0.56f * l.w, 0.94f * l.h, 0.05f * l.s, "START");
 +    drawZone(0.44f * l.w, 0.94f * l.h, 0.05f * l.s, "SELECT");
 +}
-+#endif // __ANDROID__
++#endif
 +
  bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
  {
      if (!data || size < 32)
-@@ -89,6 +280,14 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
+@@ -89,6 +276,14 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
      }
      else
      {
@@ -237,16 +229,14 @@ index 8590f14..b27e1ff 100644
              clearBit(PAD_UP);
          if (IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S))
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index 45cb9d2..23c6500 100644
+index 45cb9d2..813a84b 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
-@@ -1063,6 +1063,19 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+@@ -1063,6 +1063,17 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
          paths.hostRoot = paths.elfDirectory;
          paths.cdRoot = paths.elfDirectory;
          paths.mcRoot = paths.elfDirectory / "mc0";
 +#if defined(__ANDROID__)
-+        // The Android launcher places the user's disc image next to the boot
-+        // ELF; sceCdRead then streams real LBN sectors straight from it.
 +        if (paths.cdImage.empty())
 +        {
 +            const std::filesystem::path discImage = paths.elfDirectory / "disc.iso";
@@ -260,7 +250,7 @@ index 45cb9d2..23c6500 100644
      }
  
      setIoPaths(paths);
-@@ -2444,6 +2457,10 @@ void PS2Runtime::run()
+@@ -2444,6 +2455,10 @@ void PS2Runtime::run()
          {
              m_debugUiDrawCallback(*this, m_debugUiUserData);
          }
@@ -272,17 +262,168 @@ index 45cb9d2..23c6500 100644
  
          if (WindowShouldClose())
 diff --git a/ps2xRuntime/src/main.cpp b/ps2xRuntime/src/main.cpp
-index 563bcbd..18ca183 100644
+index 563bcbd..2e74578 100644
 --- a/ps2xRuntime/src/main.cpp
 +++ b/ps2xRuntime/src/main.cpp
-@@ -147,6 +147,39 @@ namespace
+@@ -21,6 +21,7 @@
+ #include <thread>
+ #include <cstdio>
+ #include <cstring>
++#include <time.h>
+ #endif
+ 
+ namespace
+@@ -28,9 +29,116 @@ namespace
+ #if defined(__ANDROID__)
+     int g_logcatPipeFds[2]{-1, -1};
+     std::thread g_logcatThread;
++    std::FILE *g_runLogFile = nullptr;
++
++    std::string readAndroidPackageName()
++    {
++        char packageName[256] = {};
++        FILE *cmdlineFile = std::fopen("/proc/self/cmdline", "rb");
++        if (!cmdlineFile)
++        {
++            return {};
++        }
++        const size_t readBytes = std::fread(packageName, 1, sizeof(packageName) - 1, cmdlineFile);
++        std::fclose(cmdlineFile);
++        if (readBytes == 0)
++        {
++            return {};
++        }
++        packageName[readBytes] = '\0';
++        return packageName;
++    }
++
++    std::string readMarkerRunLogPath()
++    {
++        const std::string packageName = readAndroidPackageName();
++        if (packageName.empty())
++        {
++            return {};
++        }
++        const std::filesystem::path marker = std::filesystem::path("/storage/emulated/0/Android/data") /
++                                             std::filesystem::path(packageName) / "files" / "game" / "runtime_log_path.txt";
++        FILE *markerFile = std::fopen(marker.string().c_str(), "rb");
++        if (!markerFile)
++        {
++            return {};
++        }
++        char line[1024] = {};
++        const size_t markerBytes = std::fread(line, 1, sizeof(line) - 1, markerFile);
++        std::fclose(markerFile);
++        if (markerBytes == 0)
++        {
++            return {};
++        }
++        char *newline = std::strchr(line, '\n');
++        if (newline)
++        {
++            *newline = '\0';
++        }
++        if (line[0] == '\0')
++        {
++            return {};
++        }
++        return line;
++    }
++
++    std::FILE *openRunLog(const std::string &path)
++    {
++        if (path.empty())
++        {
++            return nullptr;
++        }
++        FILE *file = std::fopen(path.c_str(), "a");
++        if (!file)
++        {
++            return nullptr;
++        }
++        std::fputs("MGS3 runtime log started", file);
++        std::fputc('\n', file);
++        std::fflush(file);
++        return file;
++    }
++
++    void openRunLogWithFallbacks()
++    {
++        g_runLogFile = openRunLog(readMarkerRunLogPath());
++        if (g_runLogFile)
++        {
++            return;
++        }
++        std::time_t now = std::time(nullptr);
++        std::tm tmv{};
++        localtime_r(&now, &tmv);
++        char stamp[16] = {};
++        std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &tmv);
++        std::error_code dirError;
++        const std::string suffix = std::string("mgs3_runtime_") + stamp + ".txt";
++        const std::filesystem::path sharedDir("/storage/emulated/0/mgs3");
++        std::filesystem::create_directories(sharedDir, dirError);
++        g_runLogFile = openRunLog((sharedDir / suffix).string());
++        if (g_runLogFile)
++        {
++            return;
++        }
++        const std::string packageName = readAndroidPackageName();
++        if (packageName.empty())
++        {
++            return;
++        }
++        const std::filesystem::path appDir = std::filesystem::path("/storage/emulated/0/Android/data") /
++                                             std::filesystem::path(packageName) / "files" / "mgs3";
++        std::filesystem::create_directories(appDir, dirError);
++        g_runLogFile = openRunLog((appDir / suffix).string());
++    }
+ 
+     void stopLogcatRedirect()
+     {
++        if (g_runLogFile)
++        {
++            std::fflush(g_runLogFile);
++            std::fclose(g_runLogFile);
++            g_runLogFile = nullptr;
++        }
+         std::fflush(stdout);
+         std::fflush(stderr);
+         close(STDOUT_FILENO);
+@@ -48,6 +156,7 @@ namespace
+ 
+     void redirectStdioToLogcat()
+     {
++        openRunLogWithFallbacks();
+         if (pipe(g_logcatPipeFds) != 0)
+         {
+             return;
+@@ -74,6 +183,20 @@ namespace
+                                                  line[len - 1] = '\0';
+                                              }
+                                              __android_log_write(ANDROID_LOG_INFO, "ps2x", line);
++                                             if (g_runLogFile)
++                                             {
++                                                 const std::time_t now = std::time(nullptr);
++                                                 std::tm tmv{};
++                                                 localtime_r(&now, &tmv);
++                                                 char stamp[10] = {};
++                                                 std::strftime(stamp, sizeof(stamp), "%H%M%S", &tmv);
++                                                 std::fputc('[', g_runLogFile);
++                                                 std::fputs(stamp, g_runLogFile);
++                                                 std::fputs("] ", g_runLogFile);
++                                                 std::fputs(line, g_runLogFile);
++                                                 std::fputc('\n', g_runLogFile);
++                                                 std::fflush(g_runLogFile);
++                                             }
+                                          }
+                                          fclose(reader);
+                                          g_logcatPipeFds[0] = -1;
+@@ -147,6 +270,36 @@ namespace
              std::cout << "Using argv boot path" << std::endl;
              return std::filesystem::path(argv[1]);
          }
 +#if defined(__ANDROID__)
-+        // NativeActivity starts us as main(0, NULL). The launcher writes the
-+        // boot ELF to a well-known app-storage location; resolve it from the
-+        // package name (read from /proc/self/cmdline).
 +        {
 +            char packageName[256] = {};
 +            if (FILE *cmdlineFile = std::fopen("/proc/self/cmdline", "rb"))

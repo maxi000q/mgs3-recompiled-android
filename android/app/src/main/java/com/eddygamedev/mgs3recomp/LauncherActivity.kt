@@ -1,12 +1,18 @@
 package com.eddygamedev.mgs3recomp
 
+import android.Manifest
 import android.app.Activity
 import android.app.NativeActivity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.OpenableColumns
+import android.provider.Settings
 import android.view.Gravity
 import android.widget.Button
 import android.widget.LinearLayout
@@ -15,38 +21,26 @@ import android.widget.Toast
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.FileWriter
+import java.io.PrintWriter
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.zip.Inflater
 
-/**
- * Launcher for the MGS3 static recompilation port.
- *
- * No game data ships with the app or the repository. The user picks their own
- * disc image (SAF), which is copied into the app's private storage. The
- * launcher then:
- *
- *  1. parses the ISO9660 file system and extracts the packed boot executable
- *     (SYSTEM.CNF -> BOOT2, e.g. SLES_820.42;1),
- *  2. inflates the zlib stream embedded at offset 0x1004 of that executable —
- *     this yields the real EE payload (1,084,340 bytes),
- *  3. wraps the payload in a minimal ELF32 image (single RWX PT_LOAD at
- *     0x100000, entry 0x100024) that the recompiled runtime can boot directly,
- *     bypassing the packed loader stub entirely,
- *  4. starts the NativeActivity, which runs the recompiled game.
- *
- * The disc image is also used in place by the runtime for real-LBN sector
- * reads (sceCdRead), so nothing is extracted wholesale.
- */
 class LauncherActivity : Activity() {
+
+    private class DiscInfo(val name: String, val size: Long)
 
     private companion object {
         const val PICK_ISO_REQUEST = 1001
+        const val STORAGE_REQUEST = 1002
 
-        // Packed loader layout (SLES_820.42;1).
         const val ZLIB_OFFSET = 0x1004
-        const val PAYLOAD_BYTES = 0x108BB4 // 1,084,340
+        const val PAYLOAD_BYTES = 0x108BB4
         const val PAYLOAD_VADDR = 0x100000
         const val ENTRY_POINT = 0x100024
 
@@ -54,8 +48,11 @@ class LauncherActivity : Activity() {
     }
 
     private lateinit var statusText: TextView
-    private lateinit var playButton: Button
     private lateinit var selectButton: Button
+    private lateinit var grantButton: Button
+    private var importing = false
+    private var runLog: PrintWriter? = null
+    private var runLogFile: File? = null
 
     private val gameDir: File by lazy {
         File(getExternalFilesDir(null), "game").apply { mkdirs() }
@@ -67,14 +64,40 @@ class LauncherActivity : Activity() {
     private val discFile: File get() = File(gameDir, "disc.iso")
     private val bootFile: File get() = File(workDir, "boot.elf")
     private val analysisFile: File get() = File(gameDir, "MGS3_analysis.elf")
+    private val sourceInfoFile: File get() = File(gameDir, "source_info.txt")
+    private val runLogMarkerFile: File get() = File(gameDir, "runtime_log_path.txt")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         buildUi()
-        refreshReadyState("Import your own copy of the game disc (ISO) to begin.")
+        ensureRunLog()
+        requestStorageIfNeeded()
+        refreshUi(initialStatus())
     }
 
-    // ------------------------------------------------------------------ UI
+    override fun onResume() {
+        super.onResume()
+        ensureRunLog()
+        if (!importing) {
+            refreshUi(initialStatus())
+        }
+    }
+
+    override fun onDestroy() {
+        runLog?.close()
+        runLog = null
+        super.onDestroy()
+    }
+
+    private fun initialStatus(): String {
+        val storageGranted = hasSharedStorage()
+        if (!storageGranted) {
+            return "Grant storage access so game logs can be saved, then select your disc image"
+        }
+        val ready = analysisFile.exists() && discFile.exists()
+        return if (ready) "Disc image imported, select it again to play"
+        else "Select your game disc image to start the game"
+    }
 
     private fun buildUi() {
         val pad = (resources.displayMetrics.density * 16).toInt()
@@ -86,7 +109,7 @@ class LauncherActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "Metal Gear Solid 3 — Native Android Port"
+            text = "Metal Gear Solid 3 Native Android Port"
             textSize = 20f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.WHITE)
@@ -99,21 +122,21 @@ class LauncherActivity : Activity() {
             setPadding(0, pad, 0, pad)
         }
 
+        grantButton = Button(this).apply {
+            text = "Grant storage access"
+            setOnClickListener { grantStorageAccess() }
+        }
+
         selectButton = Button(this).apply {
-            text = "1. Select game disc image (.iso)"
+            text = "Select disc image"
             setOnClickListener { pickIso() }
         }
 
-        playButton = Button(this).apply {
-            text = "2. Play"
-            isEnabled = false
-            setOnClickListener { startGame() }
-        }
-
         val note = TextView(this).apply {
-            text = ("Your disc image is copied into this app's private storage and used " +
-                    "in place for streaming. Nothing is uploaded and no game data is included " +
-                    "with this app. A legally obtained dump of your own disc is required.")
+            text = ("Your disc image is copied into this app's private storage and streamed in place, " +
+                    "no game data is included with this app and a legally obtained dump of your own " +
+                    "disc is required, logs are saved automatically as txt files in the mgs3 folder " +
+                    "of device storage for every run")
             textSize = 12f
             setTextColor(Color.GRAY)
             setPadding(0, pad, 0, 0)
@@ -121,24 +144,133 @@ class LauncherActivity : Activity() {
 
         root.addView(title)
         root.addView(statusText)
+        root.addView(grantButton)
         root.addView(selectButton)
-        root.addView(playButton)
         root.addView(note)
         setContentView(root)
     }
 
-    private fun setStatus(text: String) {
-        statusText.text = text
+    private fun refreshUi(message: String) {
+        val storageGranted = hasSharedStorage()
+        grantButton.visibility = if (storageGranted) Button.GONE else Button.VISIBLE
+        selectButton.isEnabled = storageGranted && !importing
+        statusText.text = if (storageGranted) message else initialStatus()
     }
 
-    private fun refreshReadyState(message: String) {
-        selectButton.isEnabled = true
-        val ready = analysisFile.exists() && discFile.exists()
-        playButton.isEnabled = ready
-        statusText.text = if (ready) "$message\nReady: ${analysisFile.absolutePath}" else message
+    private fun hasSharedStorage(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+                    PackageManager.PERMISSION_GRANTED
+        }
     }
 
-    // -------------------------------------------------------------- import
+    private fun requestStorageIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) return
+        if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                STORAGE_REQUEST
+            )
+        }
+    }
+
+    private fun grantStorageAccess() {
+        log("Storage access requested")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            } catch (t: Throwable) {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            }
+        } else {
+            requestPermissions(
+                arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                STORAGE_REQUEST
+            )
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != STORAGE_REQUEST) return
+        if (grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+        ) {
+            log("Storage access granted")
+        } else {
+            log("Storage access denied")
+            Toast.makeText(
+                this,
+                "Storage access is required so game logs can be saved",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        if (!importing) {
+            refreshUi(initialStatus())
+        }
+    }
+
+    private fun sharedLogDir(): File {
+        return File(Environment.getExternalStorageDirectory(), "mgs3")
+    }
+
+    private fun openRunLogIn(dir: File): Boolean {
+        return try {
+            if (!dir.exists() && !dir.mkdirs()) return false
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val path = File(dir, "mgs3_log_$stamp.txt")
+            val writer = PrintWriter(FileWriter(path, true), true)
+            writer.println("MGS3 Recompiled launcher log")
+            writer.println(
+                "Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}"
+            )
+            runLog?.close()
+            runLog = writer
+            runLogFile = path
+            writer.println("[${logStamp()}] Launcher started, log file ${path.absolutePath}")
+            true
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    private fun ensureRunLog() {
+        if (hasSharedStorage()) {
+            val shared = sharedLogDir()
+            val current = runLogFile
+            if (current != null && current.parentFile?.absolutePath == shared.absolutePath) return
+            if (openRunLogIn(shared)) return
+        }
+        if (runLogFile == null) {
+            openRunLogIn(File(getExternalFilesDir(null), "mgs3"))
+        }
+    }
+
+    private fun logStamp(): String {
+        return SimpleDateFormat("HHmmss", Locale.US).format(Date())
+    }
+
+    private fun log(message: String) {
+        runLog?.println("[${logStamp()}] $message")
+    }
 
     private fun pickIso() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -154,29 +286,92 @@ class LauncherActivity : Activity() {
         importDisc(data.data!!)
     }
 
-    private fun importDisc(uri: Uri) {
-        selectButton.isEnabled = false
-        playButton.isEnabled = false
-        setStatus("Copying disc image…")
-        Thread {
-            try {
-                copyUriToFile(uri, discFile) { copied, total ->
-                    runOnUiThread {
-                        setStatus("Copying disc image… %.2f / %.2f GB".format(copied / 1e9, total / 1e9))
+    private fun queryDiscInfo(uri: Uri): DiscInfo {
+        var name = ""
+        var size = -1L
+        try {
+            contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIndex >= 0 && !cursor.isNull(nameIndex)) {
+                        name = cursor.getString(nameIndex) ?: ""
+                    }
+                    val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
+                        size = cursor.getLong(sizeIndex)
                     }
                 }
-                runOnUiThread { setStatus("Extracting boot executable from ISO…") }
-                val boot = extractBootElf(discFile, workDir)
-                runOnUiThread { setStatus("Inflating payload and building boot ELF…") }
-                buildAnalysisElf(boot, analysisFile)
+            }
+        } catch (t: Throwable) {
+        }
+        return DiscInfo(name, size)
+    }
+
+    private fun isSameDiscImported(info: DiscInfo): Boolean {
+        if (info.name.isEmpty() || info.size <= 0L) return false
+        if (!discFile.exists() || !analysisFile.exists() || !sourceInfoFile.exists()) return false
+        if (discFile.length() != info.size) return false
+        val saved = try {
+            sourceInfoFile.readLines()
+        } catch (t: Throwable) {
+            emptyList()
+        }
+        return saved.isNotEmpty() && saved[0] == info.name
+    }
+
+    private fun progressText(copied: Long, total: Long): String {
+        val copiedMb = copied / (1024L * 1024L)
+        return if (total > 0) {
+            "Copying disc image, $copiedMb MB of ${total / (1024L * 1024L)} MB"
+        } else {
+            "Copying disc image, $copiedMb MB"
+        }
+    }
+
+    private fun importDisc(uri: Uri) {
+        importing = true
+        refreshUi("Reading selected disc image")
+        Thread {
+            try {
+                val info = queryDiscInfo(uri)
+                log("Disc selected, ${info.name}, ${info.size} bytes")
+                if (isSameDiscImported(info)) {
+                    log("Disc already imported, skipping import")
+                } else {
+                    runOnUiThread { refreshUi("Copying disc image") }
+                    log("Copying disc image")
+                    copyUriToFile(uri, discFile) { copied, total ->
+                        runOnUiThread { refreshUi(progressText(copied, total)) }
+                    }
+                    runOnUiThread { refreshUi("Extracting boot executable from ISO") }
+                    log("Extracting boot executable from ISO")
+                    val boot = extractBootElf(discFile, workDir)
+                    runOnUiThread { refreshUi("Building boot ELF") }
+                    log("Building boot ELF")
+                    buildAnalysisElf(boot, analysisFile)
+                    try {
+                        sourceInfoFile.writeText("${info.name}\n${info.size}\n")
+                    } catch (t: Throwable) {
+                    }
+                    log("Disc imported, boot ELF ${analysisFile.length()} bytes")
+                }
                 runOnUiThread {
-                    refreshReadyState("Done — disc imported and boot ELF built.")
-                    Toast.makeText(this, "Ready to play", Toast.LENGTH_SHORT).show()
+                    importing = false
+                    refreshUi("Starting game")
+                    startGame()
                 }
             } catch (t: Throwable) {
+                log("Import failed, ${t.message}")
                 runOnUiThread {
-                    refreshReadyState("Failed: ${t.message}")
-                    Toast.makeText(this, "Import failed: ${t.message}", Toast.LENGTH_LONG).show()
+                    importing = false
+                    refreshUi("Import failed, ${t.message}")
+                    Toast.makeText(this, "Import failed, ${t.message}", Toast.LENGTH_LONG).show()
                 }
             }
         }.start()
@@ -184,9 +379,14 @@ class LauncherActivity : Activity() {
 
     private fun startGame() {
         if (!analysisFile.exists() || !discFile.exists()) {
-            Toast.makeText(this, "Import a disc image first", Toast.LENGTH_SHORT).show()
+            refreshUi("Select your game disc image to start the game")
             return
         }
+        try {
+            runLogMarkerFile.writeText(runLogFile?.absolutePath ?: "")
+        } catch (t: Throwable) {
+        }
+        log("Starting game")
         startActivity(Intent(this, NativeActivity::class.java))
     }
 
@@ -210,8 +410,6 @@ class LauncherActivity : Activity() {
             }
         } ?: error("Cannot open the selected file")
     }
-
-    // ------------------------------------------------------------- ISO9660
 
     private class DirEntry(val extent: Int, val size: Int, val isDir: Boolean, val name: String)
 
@@ -310,7 +508,6 @@ class LauncherActivity : Activity() {
         }
     }
 
-    /** Extracts SYSTEM.CNF -> BOOT2 (e.g. SLES_820.42;1) from the ISO. */
     private fun extractBootElf(iso: File, outDir: File): File {
         outDir.mkdirs()
         RandomAccessFile(iso, "r").use { raf ->
@@ -320,25 +517,18 @@ class LauncherActivity : Activity() {
             val root = parseDirRecord(pvd, 156) ?: error("ISO root directory missing")
 
             val cnf = lookup(raf, root, "SYSTEM.CNF")
-                ?: error("SYSTEM.CNF not found — is this a PS2 disc?")
+                ?: error("SYSTEM.CNF not found, is this a PS2 disc?")
             val cnfText = String(readRange(raf, cnf.extent, cnf.size), Charsets.US_ASCII)
             val bootPath = parseBoot2(cnfText) ?: error("BOOT2 line missing in SYSTEM.CNF")
 
             val boot = lookup(raf, root, bootPath)
-                ?: error("Boot file '$bootPath' not found on disc")
+                ?: error("Boot file $bootPath not found on disc")
             val out = File(outDir, "boot.elf")
             copyRange(raf, boot.extent, boot.size, out)
             return out
         }
     }
 
-    // --------------------------------------------- payload + analysis ELF
-
-    /**
-     * Inflates the zlib stream embedded in the packed boot executable and
-     * wraps the resulting EE payload in a minimal ELF32 image the runtime
-     * boots directly (entry 0x100024, load address 0x100000).
-     */
     private fun buildAnalysisElf(boot: File, out: File) {
         val bootBytes = boot.readBytes()
         require(bootBytes.size > ZLIB_OFFSET + 16) { "Boot ELF too small" }
@@ -365,18 +555,15 @@ class LauncherActivity : Activity() {
         }
         val image = payload.toByteArray()
         require(image.size == PAYLOAD_BYTES) {
-            "Unexpected payload size ${image.size} (expected $PAYLOAD_BYTES) — wrong disc?"
+            "Unexpected payload size ${image.size}, expected $PAYLOAD_BYTES, wrong disc?"
         }
 
-        // e_flags from the boot ELF header (offset 36), mirrored for
-        // authenticity (ABI flags: mips32r2 + FPU bits).
         val eFlags = le32(bootBytes, 36)
 
         out.parentFile?.mkdirs()
         FileOutputStream(out).use { it.write(makeAnalysisElfBytes(image, eFlags)) }
     }
 
-    /** Byte-exact port of scripts/make_analysis_elf.py. */
     private fun makeAnalysisElfBytes(image: ByteArray, eFlags: Int): ByteArray {
         val ehSize = 52
         val phEntSize = 32
@@ -396,20 +583,19 @@ class LauncherActivity : Activity() {
 
         val b = ByteBuffer.allocate(shOff + shNum * shEntSize).order(ByteOrder.LITTLE_ENDIAN)
 
-        // ---- ELF header -------------------------------------------------
         b.put(0x7F.toByte())
         b.put('E'.code.toByte())
         b.put('L'.code.toByte())
         b.put('F'.code.toByte())
-        b.put(1) // ELFCLASS32
-        b.put(1) // ELFDATA2LSB
-        b.put(1) // EV_CURRENT
-        b.put(0) // ELFOSABI_NONE
-        b.put(0) // ABI version
-        repeat(7) { b.put(0) } // padding
-        b.putShort(2) // e_type = ET_EXEC
-        b.putShort(8) // e_machine = EM_MIPS
-        b.putInt(1) // e_version
+        b.put(1)
+        b.put(1)
+        b.put(1)
+        b.put(0)
+        b.put(0)
+        repeat(7) { b.put(0) }
+        b.putShort(2)
+        b.putShort(8)
+        b.putInt(1)
         b.putInt(ENTRY_POINT)
         b.putInt(phOff)
         b.putInt(shOff)
@@ -419,27 +605,23 @@ class LauncherActivity : Activity() {
         b.putShort(phNum.toShort())
         b.putShort(shEntSize.toShort())
         b.putShort(shNum.toShort())
-        b.putShort(2) // e_shstrndx
+        b.putShort(2)
 
-        // ---- Program header: single RWX PT_LOAD -------------------------
-        b.putInt(1) // PT_LOAD
-        b.putInt(0) // p_offset
+        b.putInt(1)
+        b.putInt(0)
         b.putInt(PAYLOAD_VADDR)
         b.putInt(PAYLOAD_VADDR)
         b.putInt(image.size)
         b.putInt(image.size)
-        b.putInt(7) // PF_R | PF_W | PF_X
+        b.putInt(7)
         b.putInt(0x1000)
 
-        // ---- payload + section name table -------------------------------
         b.put(image)
         b.put(shstrtab)
         repeat(pad) { b.put(0) }
 
-        // NULL section
         repeat(shEntSize) { b.put(0) }
 
-        // .text: name=1, type=PROGBITS, flags=ALLOC|EXECINSTR
         b.putInt(1)
         b.putInt(1)
         b.putInt(6)
@@ -451,7 +633,6 @@ class LauncherActivity : Activity() {
         b.putInt(0)
         b.putInt(0)
 
-        // .shstrtab: name=7, type=STRTAB
         b.putInt(7)
         b.putInt(3)
         b.putInt(0)

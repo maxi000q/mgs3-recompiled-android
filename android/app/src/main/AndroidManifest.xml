@@ -1,14 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+
     <application
         android:label="MGS3 Recompiled"
         android:hasCode="true"
         android:largeHeap="true"
         android:hardwareAccelerated="true">
 
-        <!-- Kotlin launcher: imports the user's own disc image, builds the
-             boot ELF on device, then hands off to the native runtime. -->
         <activity
             android:name=".LauncherActivity"
             android:exported="true"
@@ -20,9 +21,6 @@
             </intent-filter>
         </activity>
 
-        <!-- Native runtime: raylib's ANativeActivity glue lives in
-             libps2EntryRunner.so and calls main(0, NULL); the runtime
-             resolves the boot ELF from app storage at startup. -->
         <activity
             android:name="android.app.NativeActivity"
             android:exported="false"

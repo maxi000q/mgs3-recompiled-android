@@ -1,7 +1,16 @@
+import java.util.Locale
+
 plugins {
     id 'com.android.application'
     id 'org.jetbrains.kotlin.android'
 }
+
+def envFetchContentDir = System.getenv('FETCHCONTENT_BASE_DIR')
+def isWindowsHost = System.getProperty('os.name').toLowerCase(Locale.ROOT).contains('windows')
+def fetchContentBaseDir = (envFetchContentDir != null && !envFetchContentDir.isEmpty())
+        ? envFetchContentDir
+        : (isWindowsHost ? 'F:/fcdeps/mgs3'
+                         : System.getProperty('java.io.tmpdir') + '/fcdeps/mgs3')
 
 android {
     namespace 'com.eddygamedev.mgs3recomp'
@@ -13,7 +22,7 @@ android {
         minSdk 28
         targetSdk 35
         versionCode 1
-        versionName '1.0.0'
+        versionName '0.0.1'
 
         externalNativeBuild {
             cmake {
@@ -22,14 +31,8 @@ android {
                         '-DPS2X_BUILD_TEST=OFF',
                         '-DPS2X_BUILD_STUDIO=OFF',
                         '-DPS2X_ENABLE_SCCACHE=OFF',
-                        // The generated MGS3 code contains multi-megabyte
-                        // translation units; unity build would OOM clang.
                         '-DPS2X_ENABLE_RUNNER_UNITY_BUILD=OFF',
-                        // Keep FetchContent downloads OUTSIDE the repository:
-                        // git-for-windows dies with "'$GIT_DIR' too big" when
-                        // cloning from inside a repo whose real path is long
-                        // (it sees through subst drives too).
-                        '-DFETCHCONTENT_BASE_DIR=F:/fcdeps/mgs3',
+                        '-DFETCHCONTENT_BASE_DIR=' + fetchContentBaseDir,
                         '-DANDROID_CPP_FEATURES=rtti exceptions'
                 targets 'ps2EntryRunner'
             }
